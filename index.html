@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>YouTube Channel → CSV Export</title>
+
+  <style>
+    body{font-family:Inter,system-ui,Arial;margin:0;padding:20px;background:#f6f8fb;color:#0b1220}
+    .card{max-width:980px;margin:20px auto;padding:20px;border-radius:12px;background:white;box-shadow:0 6px 18px rgba(9,20,40,0.06)}
+    label{display:block;margin:12px 0 6px;font-weight:600}
+    input[type=text]{width:100%;padding:10px;border:1px solid #e6e9ef;border-radius:8px}
+    button{appearance:none;border:0;background:#0b63ff;color:white;padding:10px 14px;border-radius:8px;font-weight:600;cursor:pointer}
+    .progress{height:10px;background:#e6eefc;border-radius:10px;overflow:hidden;margin-top:10px}
+    .bar{height:100%;background:#2a77ff;width:0}
+    .small{font-size:0.85rem;color:#586375}
+    table{border-collapse:collapse;width:100%;margin-top:12px}
+    table,th,td{border:1px solid #ddd}
+    th,td{padding:6px;text-align:left}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>YouTube Channel → CSV Export</h2>
+
+    <label>YouTube API Key</label>
+    <input id="apiKey" type="text" placeholder="Enter API key" />
+
+    <label>YouTube Channel URL</label>
+    <input id="channelUrl" type="text" placeholder="https://www.youtube.com/channel/UC..." />
+
+    <div style="margin-top:12px; display:flex; gap:10px;">
+      <button id="runBtn">Download CSV</button>
+      <button id="previewBtn" style="background:#00a86b">Preview CSV</button>
+    </div>
+
+    <div class="progress"><div id="bar" class="bar"></div></div>
+    <div id="status" class="small">Idle</div>
+
+    <div id="output" style="margin-top:15px"></div>
+  </div>
+
+  <script>
+    const apiGet = async (apiKey, path, params={}) => {
+      const url = new URL("https://www.googleapis.com/youtube/v3/" + path);
+      params.key = apiKey;
+      Object.entries(params).forEach(([k,v]) => url.searchParams.append(k,v));
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    };
+
+    const parseChannelId = url => {
+      try {
+        const u = new URL(url);
+        const p = u.pathname.split("/").filter(Boolean);
+        if (p[0]==="channel") return {type:"channelId", id:p[1]};
+        if (p[0]==="user") return {type:"user", id:p[1]};
+        if (p[0]==="c") return {type:"custom", id:p[1]};
+        return {type:"custom", id:p[0]};
+      } catch { return null; }
+    };
+
+    async function resolveChannelId(apiKey, parsed) {
+      if (parsed.type==="channelId") return parsed.id;
+
+      if (parsed.type==="user") {
+        const r = await apiGet(apiKey,"channels",{part:"id",forUsername:parsed.id});
+        if (r.items?.length) return r.items[0].id;
+      }
+
+      const s = await apiGet(apiKey,"search",{part:"snippet",q:parsed.id,type:"channel"});
+      if (s.items?.length) return s.items[0].snippet.channelId;
+
+      throw new Error("Unable to resolve channel ID");
+    }
+
+    async function getUploadsPlaylist(apiKey, channelId) {
+      const r = await apiGet(apiKey,"channels",{part:"contentDetails",id:channelId});
+      return r.items[0].contentDetails.relatedPlaylists.uploads;
+    }
+
+    async function fetchPlaylistVideos(apiKey, playlistId, onProgress){
+      let out = [], pageToken="";
+      do {
+        const r = await apiGet(apiKey,"playlistItems",{
+          part:"contentDetails",playlistId,maxResults:50,pageToken
+        });
+        const ids = r.items.map(v=>v.contentDetails.videoId);
+        out.push(...ids);
+        onProgress(out.length);
+        pageToken = r.nextPageToken || "";
+      } while (pageToken);
+      return out;
+    }
+
+    async function fetchVideoDetails(apiKey, ids, onProgress){
+      const batch=50, rows=[];
+      for(let i=0;i<ids.length;i+=batch){
+        const slice = ids.slice(i,i+batch);
+        const r = await apiGet(apiKey,"videos",{
+          part:"snippet,statistics,contentDetails",id:slice.join(",")
+        });
+
+        r.items.forEach(v=>{
+          const sn=v.snippet, st=v.statistics;
+          rows.push({
+            videoId:v.id,
+            title:sn.title,
+            publishedAt:sn.publishedAt,
+            duration:v.contentDetails.duration,
+            views:st.viewCount || 0,
+            likes:st.likeCount || 0,
+            comments:st.commentCount || 0,
+          });
+        });
+
+        onProgress(i+slice.length);
+      }
+      return rows;
+    }
+
+    const setStatus=(msg,pct)=> {
+      document.getElementById("status").innerText=msg;
+      document.getElementById("bar").style.width=pct+"%";
+    };
+
+    /* ===========================
+         CSV EXPORT FUNCTION
+       =========================== */
+    function exportCSV(rows){
+      if (!rows.length) return;
+
+      const keys = Object.keys(rows[0]);
+      const csvRows = [];
+
+      // Header
+      csvRows.push(keys.join(","));
+
+      // Data
+      for (const row of rows){
+        const values = keys.map(k => {
+          const val = row[k] ?? "";
+          return `"${String(val).replace(/"/g,'""')}"`;
+        });
+        csvRows.push(values.join(","));
+      }
+
+      const csvString = "\uFEFF" + csvRows.join("\n");
+      const blob = new Blob([csvString], {type:"text/csv"});
+      const url = URL.createObjectURL(blob);
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "youtube_channel_videos.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function escapeHtml(s){
+      return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    }
+
+    document.getElementById("runBtn").onclick = async ()=>{
+      const key=apiKey.value.trim(), url=channelUrl.value.trim();
+      if(!key||!url) return alert("API key and channel URL required");
+
+      try{
+        setStatus("Parsing URL...",10);
+        const parsed=parseChannelId(url);
+
+        setStatus("Resolving channel ID...",20);
+        const channelId=await resolveChannelId(key,parsed);
+
+        setStatus("Fetching uploads playlist...",30);
+        const uploads=await getUploadsPlaylist(key,channelId);
+
+        setStatus("Fetching video IDs...",40);
+        const ids=await fetchPlaylistVideos(key,uploads,c=>setStatus(`Video IDs: ${c}`,40));
+
+        setStatus("Fetching video details...",60);
+        const rows=await fetchVideoDetails(key,ids,c=>setStatus(`Details ${c}/${ids.length}`,60));
+
+        setStatus("Building CSV...",90);
+        exportCSV(rows);
+        setStatus("Done!",100);
+
+      }catch(e){
+        setStatus("Error",0);
+        alert(e.message);
+      }
+    };
+
+    document.getElementById("previewBtn").onclick = async ()=>{
+      const key=apiKey.value.trim(), url=channelUrl.value.trim();
+      if(!key||!url) return alert("API key and channel URL required");
+
+      try{
+        setStatus("Preparing preview...",20);
+        const parsed=parseChannelId(url);
+        const channelId=await resolveChannelId(key,parsed);
+        const uploads=await getUploadsPlaylist(key,channelId);
+        const ids=await fetchPlaylistVideos(key,uploads,()=>{});
+
+        const previewIds = ids.slice(0,50);
+        const rows=await fetchVideoDetails(key,previewIds,()=>{});
+
+        let html = "<h3>Preview (first 50 videos)</h3>";
+        html += "<table><tr><th>Title</th><th>Views</th><th>Likes</th><th>Comments</th><th>Published</th></tr>";
+
+        rows.forEach(r=>{
+          html += `<tr>
+            <td>${escapeHtml(r.title)}</td>
+            <td>${r.views}</td>
+            <td>${r.likes}</td>
+            <td>${r.comments}</td>
+            <td>${r.publishedAt}</td>
+          </tr>`;
+        });
+
+        html += "</table>";
+        output.innerHTML = html;
+
+        setStatus("Preview ready",100);
+
+      }catch(e){
+        setStatus("Error",0);
+        output.innerHTML="<pre>"+e.message+"</pre>";
+      }
+    };
+  </script>
+</body>
+</html>
